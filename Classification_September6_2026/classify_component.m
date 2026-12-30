@@ -1,5 +1,3 @@
-clear all;
-
 % NOTE: If any patterns need to be added/removed/updated: 
 % Update the "prepare_slices.m" and "order_groups.m" scripts. 
 % In "prepare_slices.m", the pattern name and corresponding slice numbers 
@@ -17,24 +15,43 @@ clear all;
 
 %% Begin. Change line 13 to component number, and 14 to the to-be-classified network
 
-% network that we want to classify
-fprintf('Please select component to classify.\n');
-[file,filepath] = uigetfile('*.img;*.nii','Multiselect','on');
+function classify_components(input_file)
+
+% Add classification directories to MATLAB path
+script_loc = mfilename('fullpath');
+script_path = fileparts(script_loc);
+addpath(genpath(script_path));
+
+% Classify one component passed from SLURM
+
+if nargin < 1 || isempty(input_file)
+    error('No input component supplied.');
+end
+
+% Convert input to character array
+input_file = char(input_file);
+
+% Extract filename and directory
+[filepath, filename, ext] = fileparts(input_file);
+
+if isempty(filepath)
+    filepath = pwd;
+end
+
+filepath = [filepath filesep];
+file = [filename ext];
+
+% Make sure the input exists
+if ~isfile(fullfile(filepath,file))
+    error('Input file does not exist: %s', input_file);
+end
+
+fprintf('Processing component: %s\n', input_file);
 
 num_images = 1;
 
-if isequal(file,0)
-   disp('No file selected');
-   return;
-elseif isa(file,'cell')
-    num_images = size(file,2);
-end
-
-
 for img = 1:num_images
     for flip_val = 0:1
-
-        clearvars -except num_exemplars num_images flip_val img file filepath
 
         if num_images == 1
             curr_img = file;
@@ -68,14 +85,27 @@ for img = 1:num_images
         script_loc = mfilename('fullpath');
         script_path = fileparts(script_loc);
 
-        exemplars = dir([script_path filesep 'Exemplars' filesep '*.nii']);
-        exemplar_imgs(size(exemplars,1)) = struct();
-        for i = 1:size(exemplars,1)
-            ex = [script_path filesep 'Exemplars' filesep exemplars(i).name];
-            ex = load_nii(ex);
-            ex = ex.img;
-            exemplar_imgs(i).img = ex;
-        end
+exemplars = dir([script_path filesep 'Exemplars' filesep '*.nii']);
+
+num_exemplars = numel(exemplars);
+
+if num_exemplars == 0
+    error('No exemplar NIfTI files found in: %s', ...
+        [script_path filesep 'Exemplars']);
+end
+
+% Preallocate structure with the required field
+exemplar_imgs = struct('img', cell(1,num_exemplars));
+
+for i = 1:num_exemplars
+    ex_path = fullfile(script_path, 'Exemplars', exemplars(i).name);
+
+    fprintf('Loading exemplar %d/%d: %s\n', ...
+        i, num_exemplars, exemplars(i).name);
+
+    nii = load_nii(ex_path);
+    exemplar_imgs(i).img = nii.img;
+end
 
         num_exemplars = size(exemplars,1);
         %% One version
@@ -83,12 +113,29 @@ for img = 1:num_images
         % exemplar using the slices associated with each exemplar 
 
         fprintf('Calculating correlations per exemplar pattern (v1)...\n');
-        ex_slice_groups(size(exemplars,1)) = struct();
-        for i = 1:size(ex_slice_groups,2)
-            j = shift(i);
-            ex_slice_groups(i).name = slices(j).N;
-        end
-        ex_slice_groups = initialize_struct(ex_slice_groups,size(exemplars,1),0);
+num_exemplars = numel(exemplars);
+
+% Preallocate structure with all required fields
+ex_slice_groups = struct( ...
+    'name', cell(1,num_exemplars), ...
+    'pos', cell(1,num_exemplars), ...
+    'neg', cell(1,num_exemplars), ...
+    'tot', cell(1,num_exemplars), ...
+    'pc_pos', cell(1,num_exemplars), ...
+    'pc_neg', cell(1,num_exemplars), ...
+    'pc_tot', cell(1,num_exemplars));
+
+for i = 1:num_exemplars
+    j = shift(i);
+    ex_slice_groups(i).name = slices(j).N;
+
+    ex_slice_groups(i).pos = 0;
+    ex_slice_groups(i).neg = 0;
+    ex_slice_groups(i).tot = 0;
+    ex_slice_groups(i).pc_pos = 0;
+    ex_slice_groups(i).pc_neg = 0;
+    ex_slice_groups(i).pc_tot = 0;
+end
 
         flip_ex = zeros(1,num_exemplars);
         flip_val_pos = zeros(1,num_exemplars);
@@ -136,8 +183,19 @@ for img = 1:num_images
             A_slice_groups = [A_slice_groups,slices(i).A];
         end
 
-        num_slice_groups = size(C_slice_groups,2) + size(A_slice_groups,2);
-        groups_ex(num_slice_groups) = struct();
+num_slice_groups = size(C_slice_groups,2) + size(A_slice_groups,2);
+
+num_exemplars = numel(exemplars);
+
+% Preallocate structure with all required fields
+groups_ex = struct( ...
+    'name', cell(1,num_slice_groups), ...
+    'pos', cell(1,num_slice_groups), ...
+    'neg', cell(1,num_slice_groups), ...
+    'tot', cell(1,num_slice_groups), ...
+    'pc_pos', cell(1,num_slice_groups), ...
+    'pc_neg', cell(1,num_slice_groups), ...
+    'pc_tot', cell(1,num_slice_groups));
 
         C_names = [];
         A_names = [];
@@ -197,6 +255,7 @@ for img = 1:num_images
         comp_summary = get_comp_summary(to_match);
         write_output(v1_summary,0,v3_summary,filepath,curr_img,comp_summary,num_exemplars,flip_ex,flip_val_pos,flip_val_neg,name,flip);
     end
+end
 end
     
 %% Helper functions
@@ -400,11 +459,9 @@ function output = perform_correlation(v,input,ex_slices,tm_slices,idx1,idx2)
     end
 end
 
-%% Shifts index to match 8 slice types to 10 exemplars (1h vs 2h response, DMNs share slices)
+%% Shifts index to match 10 slice types to 11 exemplars (1h vs 2h response, DMNs share slices)
 function j = shift(i)
-    if i > 8
-        j = i-2;
-    elseif i > 6
+    if i > 7
         j = i-1;
     else
         j = i;
@@ -418,7 +475,7 @@ function summary = write_summary(version,input_struct)
 
     for i = 1:size(input_struct,2)
         if version == 1 || version == 2
-            if i < 6 || i > 9
+            if i < 7 || i > 8
                 c(i).name = input_struct(i).name;
             else
                 c(i).name = getname(i);
@@ -456,13 +513,13 @@ function write_output(v1,v2,v3,path,file,comp,num_exemplars,flip_ex,flip_val_pos
     perc_neg = num2str(round(comp.numneg/(comp.numpos+comp.numneg)*100,2));
     
     if upper(flip) == 'N'
-        f = fopen([path name '_match_pos.txt'],'w');
+        f = fopen([path name '_match_Pos.txt'],'w');
         fprintf(f,'Number of positive voxels in component:, %s (%s%%)\n',addComma(comp.numpos),perc_pos);
         fprintf(f,'Range of positive loadings in component:, [%s,%s]\n',num2str(comp.minpos),num2str(comp.maxpos));
         fprintf(f,'Number of negative voxels in component:, %s (%s%%)\n',addComma(comp.numneg),perc_neg);
         fprintf(f,'Range of negative loadings in component:, [%s,%s]\n\n',num2str(comp.minneg),num2str(comp.maxneg));
     elseif upper(flip) == 'Y'
-        f = fopen([path name '_match_pp_negl.txt'],'w');
+        f = fopen([path name '_match_PP_NegL.txt'],'w');
         fprintf(f,'Number of positive voxels in component:, %s (%s%%)\n',addComma(comp.numneg),perc_neg);
         fprintf(f,'Range of positive loadings in component:, [%s,%s]\n',num2str(-comp.maxneg),num2str(-comp.minneg));
         fprintf(f,'Number of negative voxels in component:, %s (%s%%)\n',addComma(comp.numpos),perc_pos);
@@ -473,8 +530,8 @@ function write_output(v1,v2,v3,path,file,comp,num_exemplars,flip_ex,flip_val_pos
 
     v1_pos = vertcat(v1.pos);
     v1_name = vertcat(v1.name);
-    v1_pos = [v1_pos(1:7);v1_pos(10:num_exemplars)];
-    v1_name = [v1_name(1:7);v1_name(10:num_exemplars)];
+    v1_pos = [v1_pos(1:6);v1_pos(9:num_exemplars)];
+    v1_name = [v1_name(1:6);v1_name(9:num_exemplars)];
     [v1_pos_sorted,pos_idx] = sort(v1_pos,'descend');
     v1_name_sorted = v1_name(pos_idx);
     fprintf(f,'\nFisher Z based on exemplar groupings\n\n'); %(v1)
@@ -482,9 +539,9 @@ function write_output(v1,v2,v3,path,file,comp,num_exemplars,flip_ex,flip_val_pos
     fprintf(f,'Best match,%s\n',char(v1_name(max_ex)));
     v1_best_match_pos = char(v1_name(max_ex));
     for i = 1:size(vertcat(v1.name),1)
-        if i < 8
+        if i < 7
             fprintf(f,'%s,%.2f\n',char(v1_name_sorted(i)),v1_pos_sorted(i));
-        elseif i > 9
+        elseif i > 8
             fprintf(f,'%s,%.2f\n',char(v1_name_sorted(i-2)),v1_pos_sorted(i-2));
         end
     end
@@ -495,20 +552,20 @@ function write_output(v1,v2,v3,path,file,comp,num_exemplars,flip_ex,flip_val_pos
     v3_name = vertcat(v3.name);
     for i = 1:size(order,2)
         v3_pos = v3(order(i)).pos;
-        v3_pos = [v3_pos(1:7);v3_pos(10:num_exemplars)];
+        v3_pos = [v3_pos(1:7);v3_pos(9:num_exemplars)];
         listout = sprintf('%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f',v3_pos);
         fprintf(f,'%s,%s\n',char(v3_name(order(i))),listout);
     end
     fclose(f);
     
     if upper(flip) == 'N'
-        f = fopen([path name '_match_neg.txt'],'w');
+        f = fopen([path name '_match_Neg.txt'],'w');
         fprintf(f,'Number of positive voxels in component:, %s (%s%%)\n',addComma(comp.numpos),perc_pos);
         fprintf(f,'Range of positive loadings in component:, [%s,%s]\n',num2str(comp.minpos),num2str(comp.maxpos));
         fprintf(f,'Number of negative voxels in component:, %s (%s%%)\n',addComma(comp.numneg),perc_neg);
         fprintf(f,'Range of negative loadings in component:, [%s,%s]\n\n',num2str(comp.minneg),num2str(comp.maxneg));
     elseif upper(flip) == 'Y'
-        f = fopen([path name '_match_np_posl.txt'],'w');
+        f = fopen([path name '_match_NP_PosL.txt'],'w');
         fprintf(f,'Number of positive voxels in component:, %s (%s%%)\n',addComma(comp.numneg),perc_neg);
         fprintf(f,'Range of positive loadings in component:, [%s,%s]\n',num2str(-comp.maxneg),num2str(-comp.minneg));
         fprintf(f,'Number of negative voxels in component:, %s (%s%%)\n',addComma(comp.numpos),perc_pos);
@@ -519,8 +576,8 @@ function write_output(v1,v2,v3,path,file,comp,num_exemplars,flip_ex,flip_val_pos
 
     v1_neg = vertcat(v1.neg);
     v1_name = vertcat(v1.name);
-    v1_neg = v1_neg(8:9);
-    v1_name = v1_name(8:9);
+    v1_neg = v1_neg(7:8);
+    v1_name = v1_name(7:8);
     [v1_neg_sorted,v1_neg_idx] = sort(v1_neg,'descend');
     v1_name_sorted = v1_name(v1_neg_idx);
     fprintf(f,'\nFisher Z based on exemplar groupings\n\n'); %(v1)
@@ -536,7 +593,7 @@ function write_output(v1,v2,v3,path,file,comp,num_exemplars,flip_ex,flip_val_pos
     ex_line(f,'neg');
     for i = 1:size(order,2)
         v3_neg = v3(order(i)).neg;
-        v3_neg = v3_neg(8:9);
+        v3_neg = v3_neg(7:8);
         listout = sprintf('%.2f,%.2f',v3_neg);
         fprintf(f,'%s,%s\n',char(v3_name(order(i))),listout);
     end
@@ -592,23 +649,21 @@ end
 
 function ex_line(f,type)
     if strcmp(type,'pos')
-            fprintf(f,',CE,LANG,INT,EXT,INIT,RESP1,RESP2,AUD,AAR,FVF\n');
+            fprintf(f,',RE-EV,LAN,MAIN,MD,INIT,SM,AUD,SSI,PvC\n');
     elseif strcmp(type,'neg')
-        fprintf(f,',DMNT, DMNN\n');
+        fprintf(f,',DMB, DMA\n');
     end
 end
 
 %% Gets name of exemplar
 
 function name = getname(i)
-    if i == 6
-        name = {'One-handed Response'};
+    if i == 1
+        name = {'Re-Evaluation'};    
     elseif i == 7
-        name = {'Two-handed Response'};
+        name = {'Default Mode B'};
     elseif i == 8
-        name = {'Traditional DMN'};
-    elseif i == 9
-        name = {'Novel DMN'};
+        name = {'Default Mode A'};
     end
 end
 
